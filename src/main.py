@@ -1,6 +1,7 @@
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import numpy as np
 import pandas as pd
 from jiwer import wer, cer
 from tqdm import tqdm
@@ -13,6 +14,7 @@ from functools import lru_cache
 
 from .models import IndicConformerModel, MenkaModel, GPT4oTranscribeModel, DeepgramNova3Model, SarvamAIModel, GeminiModel
 from .tasks import STTDataset, _STT_BENCH_DATASET
+from .timing import timed_transcribe
 
 torch.set_grad_enabled(False)
 
@@ -127,6 +129,7 @@ def evaluate(model_path: str = typer.Option(..., "--dir", help="Path to director
 
         model_name = ""
         dataset_name = ""
+        pooled_latency_ms = []  # raw per-sample latencies across all splits
 
         for csv_file in tqdm(csv_fnames, desc="Evaluating CSV files"):
             df = pd.read_csv(csv_file)
@@ -143,33 +146,52 @@ def evaluate(model_path: str = typer.Option(..., "--dir", help="Path to director
             model_name = df["model_name"].iloc[0]
             dataset_name = df["dataset_name"].iloc[0]
 
-            results.append(
-                {
-                    "model_name": model_name,
-                    "dataset_name": dataset_name,
-                    "split": df["split"].iloc[0],
-                    "wer": 100 * wer(df["normalized_ground_truth"].tolist(), df["normalized_transcript"].tolist()),
-                    "cer": 100 * cer(df["normalized_ground_truth"].tolist(), df["normalized_transcript"].tolist()),
-                }
-            )
+            row = {
+                "model_name": model_name,
+                "dataset_name": dataset_name,
+                "split": df["split"].iloc[0],
+                "wer": 100 * wer(df["normalized_ground_truth"].tolist(), df["normalized_transcript"].tolist()),
+                "cer": 100 * cer(df["normalized_ground_truth"].tolist(), df["normalized_transcript"].tolist()),
+            }
+            if "latency_ms" in df.columns:
+                latency = df["latency_ms"].dropna().to_numpy()
+                if latency.size > 0:
+                    row["latency_ms_p50"] = float(np.percentile(latency, 50))
+                    row["latency_ms_p95"] = float(np.percentile(latency, 95))
+                    row["latency_ms_mean"] = float(latency.mean())
+                    pooled_latency_ms.extend(latency.tolist())
+            results.append(row)
 
         if results:
             overall_wer = sum(r["wer"] for r in results) / len(results)
             overall_cer = sum(r["cer"] for r in results) / len(results)
-            results.append(
-                {
-                    "model_name": model_name,
-                    "dataset_name": dataset_name,
-                    "split": "all",
-                    "wer": overall_wer,
-                    "cer": overall_cer,
-                }
-            )
+            summary = {
+                "model_name": model_name,
+                "dataset_name": dataset_name,
+                "split": "all",
+                "wer": overall_wer,
+                "cer": overall_cer,
+            }
+            # Percentiles computed over the pooled raw samples — averaging per-split
+            # percentiles would understate tail latency.
+            if pooled_latency_ms:
+                pooled = np.asarray(pooled_latency_ms)
+                summary["latency_ms_p50"] = float(np.percentile(pooled, 50))
+                summary["latency_ms_p95"] = float(np.percentile(pooled, 95))
+                summary["latency_ms_mean"] = float(pooled.mean())
+            results.append(summary)
             results_df = pd.DataFrame(results)
             results_df.to_csv(results_path, index=False)
 
+            latency_note = ""
+            if "latency_ms_mean" in summary:
+                latency_note = (
+                    f", Latency p50 = {summary['latency_ms_p50']:.0f}ms, "
+                    f"p95 = {summary['latency_ms_p95']:.0f}ms"
+                )
             print(
-                f"Overall WER = {overall_wer:.2f}, Overall CER = {overall_cer:.2f} for {model_name} over {dataset_name}"
+                f"Overall WER = {overall_wer:.2f}, Overall CER = {overall_cer:.2f}{latency_note} "
+                f"for {model_name} over {dataset_name}"
             )
             print(f"Saved evaluation metrics to: {os.path.abspath(results_path)}")
         else:
@@ -194,17 +216,19 @@ def run_model_on_dataset(model, dataset, split: str, concurrency: int = 6):
     ground_truths = []
     transcripts = []
     languages = []
+    latencies_ms = []
 
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         futures = {}
         for audio, sr, ground_truth, language in dataset.__iter__(split):
-            future = executor.submit(model.transcribe, audio=audio, sampling_rate=sr, language=language)
+            future = executor.submit(timed_transcribe, model, audio, sr, language)
             futures[future] = (ground_truth, language)
 
         for future in tqdm(as_completed(futures), total=len(futures)):
             try:
-                transcription = future.result()
+                transcription, latency_ms = future.result()
                 transcripts.append(transcription)
+                latencies_ms.append(latency_ms)
 
                 ground_truths.append(futures[future][0])
                 languages.append(futures[future][1])
@@ -219,6 +243,7 @@ def run_model_on_dataset(model, dataset, split: str, concurrency: int = 6):
             "split": [split] * len(ground_truths),
             "model_name": [model.name] * len(ground_truths),
             "language": languages,
+            "latency_ms": latencies_ms,
         }
     )
     return df
@@ -250,6 +275,12 @@ def run(
         "--do-evaluate",
         help="Evaluate WER & CER metrics",
     ),
+    concurrency: int = typer.Option(
+        6,
+        "--concurrency",
+        help="In-flight transcribe calls per dataset split. Use 1 for clean single-call latency numbers.",
+        min=1,
+    ),
 ):
     model_cls = _MODEL_CLASSES[model_name]
     model = model_cls(model_name)
@@ -265,7 +296,7 @@ def run(
         dataset_splits = get_dataset_split_names(_STT_BENCH_DATASET, dataset_name)
         for split in dataset_splits:
             try:
-                df_split = run_model_on_dataset(model, dataset, split)
+                df_split = run_model_on_dataset(model, dataset, split, concurrency=concurrency)
             except Exception as e:
                 print(f"Error evaluating model on dataset {dataset_name} split {split}: {e}")
                 continue

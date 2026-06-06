@@ -64,10 +64,30 @@ This command writes inference outputs to `inference/{model}/{dataset}` for every
 stt-bench run --model gpt-4o-transcribe --eval-datasets Fleurs
 ```
 
-### 3. Evaluate WER and CER metrics
+By default `run` issues 6 transcribe calls in flight per dataset split. Use `--concurrency` to change the regime — important for clean latency numbers (see below):
+
+```bash
+stt-bench run --model gpt-4o-transcribe --concurrency 1
+```
+
+### 3. Evaluate WER, CER, and latency metrics
 
 ```bash
 stt-bench evaluate --dir inference/{model}
 ```
 
-The evaluation step generates `metrics/{model}/{dataset}/evaluation_metrics.csv`, summarizing WER and CER per split and providing overall metrics for the dataset.
+The evaluation step generates `metrics/{model}/{dataset}/evaluation_metrics.csv`, summarizing WER, CER, and per-call latency per split, plus pooled overall metrics for the dataset.
+
+#### Latency
+
+Every predictions CSV carries a `latency_ms` column captured around each `model.transcribe(...)` call, and `evaluate` rolls it up to:
+
+| Column | Meaning |
+|---|---|
+| `latency_ms_p50` | Median per-call wall-clock latency |
+| `latency_ms_p95` | 95th percentile per-call latency |
+| `latency_ms_mean` | Arithmetic mean per-call latency |
+
+Overall (split = `all`) percentiles are computed over the pooled raw per-sample latencies, not averaged across per-split percentiles.
+
+> Latency is measured inside the worker thread, so it reflects per-call API time and excludes the future's queue-wait. Reported numbers still describe behavior **under the run's concurrency regime** — a hosted model that throttles at concurrency 6 will look slower per call than at concurrency 1. For apples-to-apples cross-model latency comparisons, pin `--concurrency 1`.
